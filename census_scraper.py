@@ -264,10 +264,11 @@ def geo_options(fips):
     opts.append((None, None))                       # last resort: no geography
     return list(dict.fromkeys(opts))[:8]
 
+INT_DIMS = re.compile(r"^(age|sex)$", re.I)   # int-typed columns that are really dimensions (IDB)
 
 def plan_variables(v):
     """Split variables into series dimensions (codes/labels) and value columns, in request chunks."""
-    usable = [n for n, i in v.items() if not i.get("predicateOnly") and n not in SKIP]
+    usable = [n for n, i in v.items() if not i.get("predicateOnly") and n not in SKIP and n.upper() != "YR"]         
     # "required": "true" and "default displayed" both mark the dataset's dimensions
     # (SAHIE's AGECAT/SEXCAT/RACECAT/IPRCAT are "default displayed" strings)
     required = [n for n in usable if str(v[n].get("required", "")).lower() in ("true", "default displayed")]
@@ -276,7 +277,7 @@ def plan_variables(v):
     else:
         values = [n for n in usable
                   if (v[n].get("predicateType") in ("int", "float") or is_measure(n, v[n]))
-                  and n not in required and not TIME_LIKE.match(n) and not looks_like_code(n, v[n])]
+                  and n not in required and not TIME_LIKE.match(n) and not looks_like_code(n, v[n]) and not INT_DIMS.match(n)]
     required = [n for n in required if n not in values]     # cell_value is "required" but it is the value
     strings = [n for n in usable if n not in values]
     strings = (required + [n for n in strings if n not in required])
