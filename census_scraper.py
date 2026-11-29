@@ -155,7 +155,7 @@ def http_get(url, params=None, retries=4):
             if "key" in loc:
                 raise ApiKeyError(f"Census redirected to {loc} (API key missing or invalid)")
             return r
-        if r.status_code in (429, 502, 503, 504):
+        if r.status_code in (429, 500, 502, 503, 504, 524):
             last = f"HTTP {r.status_code}"
             time.sleep(3 * 2 ** attempt)
             continue
@@ -264,7 +264,7 @@ def geo_options(fips):
         elif req == ["state"]:
             opts.append((f"{name}:*", f"state:{SMALL_STATE}"))
         elif req == ["state", "county"]:
-            opts.append((f"{name}:*", f"state:{SMALL_STATE} county:001"))
+            opts.append((f"{name}:*", f"state:{SMALL_STATE} county:*"))
     opts.append((None, None))                       # last resort: no geography
     return list(dict.fromkeys(opts))[:8]
 
@@ -412,24 +412,29 @@ def widen(geo):
     return for_, in_
 
 def fetch_rows(base, names, geo, has_time):
-    """Full history for one variable chunk. Falls back to decade chunks if one call fails."""
+    """Full history for one chunk. Falls back to decades, then 5-year halves. Flags failed ranges."""
     for_, in_ = geo
     full = f"from {SINCE}" if SINCE else "from 1900"
     rows, err = query(base, names, for_, in_, full if has_time else None)
     if rows is not None or not has_time:
         return rows, err, full if has_time else None
-    # one big call failed: go decade by decade
-    out, errs = [], []
+    out, failed = [], []
     start = int(SINCE) if SINCE else 1940
     for s in range(start, datetime.now().year + 1, 10):
         part, perr = query(base, names, for_, in_, f"from {s} to {s + 9}")
+        if part is None:                                  # decade failed: try two 5-year halves
+            part = []
+            for a, b in ((s, s + 4), (s + 5, s + 9)):
+                half, herr = query(base, names, for_, in_, f"from {a} to {b}")
+                if half:
+                    part += half
+                elif half is None:
+                    failed.append(f"{a}-{b}: {herr}"[:90])
         if part:
             out += part
-        elif perr:
-            errs.append(f"{s}s: {perr[:80]}")
     if out:
-        return out, None, "decade chunks" + (f" ({len(errs)} decades failed)" if errs else "")
-    return None, (errs[0] if errs else err), "decade chunks"
+        return out, None, "decade chunks" + (f" (FAILED: {len(failed)} ranges)" if failed else "")
+    return None, (failed[0] if failed else err), "decade chunks"
 
 
 def pick_geography(base, names, fips, has_time):
@@ -532,6 +537,7 @@ def process_dataset(job):
         # d + e. pull each geography x chunk, group into series ------------------
         series = defaultdict(lambda: {"obs": {}})
         key_union, unresolved, time_desc = [], 0, ""
+        partial = False
         for geo in geos:
             geo = widen(geo)
             geo_label = f"{geo[0]} in {geo[1]}"
@@ -541,7 +547,10 @@ def process_dataset(job):
                 records, err, time_desc = fetch_rows(base, names, geo, has_time)
                 if records is None:
                     print(f"[{ds_id}] {geo_label}: {err}")      # skip this geo, keep the others
+                    partial = True
                     continue
+                if "FAILED" in (time_desc or ""):
+                    partial = True
                 if not records:
                     continue
                 time_cols = add_time(records)
@@ -588,10 +597,13 @@ def process_dataset(job):
         n_obs = sum(e["n_observations"] for e in entries)
         extra = {"key_columns": key_union, "geography": row["geography"],
                  "duplicate_rows_dropped": unresolved}
-        write_manifest(manifest_path, series_dir, job, "ok", entries, extra)
+        status = "partial" if partial else "ok"
+        write_manifest(manifest_path, series_dir, job, status, entries, extra)
         row.update(n_series=len(entries), n_observations=n_obs)
         msg = f"{unresolved} duplicate (series,time) rows dropped" if unresolved else ""
-        return done("ok", msg)
+        if partial:
+            msg = ("PARTIAL: some geographies/decades failed; " + msg)[:300]
+        return done(status, msg)
 
     except ApiKeyError as e:
         return done("key_error", e)
@@ -747,7 +759,7 @@ def main():
                "largest_datasets_mb": {r["dataset_id"]: r.get("size_mb", 0) for r in
                                        sorted(results, key=lambda r: -r.get("size_mb", 0))[:20]},
                "failed": [{"dataset_id": r["dataset_id"], "status": r["status"], "message": r["message"]}
-                          for r in results if r["status"] in ("error", "empty")],
+                            for r in results if r["status"] in ("error", "empty", "partial")],
                "warnings": [{"dataset_id": r["dataset_id"], "message": r["message"]}
                             for r in results if r["status"] == "ok" and "duplicate" in r["message"]]}
     write_json(OUT / "run_summary.json", summary)
