@@ -571,7 +571,7 @@ def process_dataset(job):
         partial = False
         for geo in geos:
             geo = widen(geo)
-            geo_label = f"{geo[0]} in {geo[1]}"
+            geo_label = " ".join(x for x in (geo[0], f"in {geo[1]}" if geo[1] else None) if x) or "none"
             key_cols = None
             for chunk in chunks:
                 names = list(dict.fromkeys(strings + chunk + [s for c in chunk for s in sat.get(c, [])]))
@@ -600,7 +600,7 @@ def process_dataset(job):
                     key_union = list(dict.fromkeys(key_union + key_cols))
                 attr_cols = [c for c in records[0]
                              if c not in key_cols and c not in chunk and c not in sat_all
-                             and c not in time_cols and c != "_time"]
+                             and c not in time_cols and c != "_time" and not TIME_LIKE.match(c)]
                 for r in records:
                     dims = {"geography": geo_label} if multi_geo else {}
                     dims.update({c: r.get(c) for c in key_cols})
@@ -614,9 +614,12 @@ def process_dataset(job):
                         ob = {"time": r["_time"], "value": to_number(raw)}
                         if ob["value"] is None and raw not in (None, ""):
                             ob["raw"] = raw                       # flags like (S), (NA), X
-                        attrs = {c: r.get(c) for c in attr_cols + sat.get(val, []) if r.get(c) not in (None, "")}
+                        attrs = {c: r.get(c) for c in sat.get(val, []) if r.get(c) not in (None, "")}
                         if attrs:
-                            ob["attributes"] = attrs
+                            ob["attributes"] = attrs                  # flags: standard error, imputation...
+                        extra_a = {c: r.get(c) for c in attr_cols if r.get(c) not in (None, "")}
+                        if extra_a:
+                            ob["_extra"] = extra_a                    # labels; hoisted to the series in write_series
                         s["obs"][r["_time"]] = ob
 
         row.update(time_query=time_desc or "", key_columns=",".join(key_union))
@@ -670,6 +673,19 @@ def write_series(series_dir, job, slug, v, series, row, base, time_desc):
         used.add(sid.lower())
         obs = [s["obs"][t] for t in sorted(s["obs"])]       # Census does not return rows in order
         times = [o["time"] for o in obs]
+        # label columns (GEO_TTL, NAICS_TTL, ST ...): constant within a series -> store once on the series;
+        # if one ever varies across observations, keep it on each observation instead
+        labels = {}
+        for c in {c for o in obs for c in o.get("_extra", {})}:
+            vals = {o.get("_extra", {}).get(c) for o in obs}
+            if len(vals) == 1:
+                labels[c] = next(iter(vals))
+            else:
+                for o in obs:
+                    if c in o.get("_extra", {}):
+                        o.setdefault("attributes", {})[c] = o["_extra"][c]
+        for o in obs:
+            o.pop("_extra", None)
         doc = {
             "series_id": sid,
             "series_key": full_key,
@@ -680,6 +696,7 @@ def write_series(series_dir, job, slug, v, series, row, base, time_desc):
             "value_label": (v.get(val) or {}).get("label"),
             "dimensions": dims,
             "dimension_labels": {c: (v.get(c) or {}).get("label", "geography") for c in dims},
+            "labels": labels,
             "frequency": frequency(v, times),
             "units": None,      # not provided by the Census API; fill from documentation later
             "n_observations": len(obs),
