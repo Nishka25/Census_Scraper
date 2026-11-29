@@ -268,12 +268,14 @@ def geo_options(fips):
     opts.append((None, None))                       # last resort: no geography
     return list(dict.fromkeys(opts))[:8]
 
-INT_DIMS = re.compile(r"^(age|sex|row_char_spaces|.*_ord)$", re.I)
+INT_DIMS = re.compile(r"^(age|sex|indlevel|row_char_spaces|.*_ord)$", re.I)
 
 GEO_LABELS = {"geotype", "geo_ttl", "us"}   # int-typed in metadata but really geography labels (ASM)
 
+FLAG_SUFFIX = re.compile(r"_(s|f|imp)$", re.I)   # standard error / flag / imputation flag
+
 def plan_variables(v):
-    """Split variables into series dimensions (codes/labels) and value columns, in request chunks."""
+    """Split variables into series dimensions, value columns, and per-value flag columns (attributes)."""
     usable = [n for n, i in v.items() if not i.get("predicateOnly") and n not in SKIP
               and n.upper() != "YR"]
     required = [n for n in usable if str(v[n].get("required", "")).lower() in ("true", "default displayed")]
@@ -284,17 +286,45 @@ def plan_variables(v):
                   if (v[n].get("predicateType") in ("int", "float") or is_measure(n, v[n]))
                   and n not in required and not TIME_LIKE.match(n) and not looks_like_code(n, v[n])
                   and not INT_DIMS.match(n) and n.lower() not in GEO_LABELS]
-    required = [n for n in required if n not in values]
-    strings = [n for n in usable if n not in values]
+    # flag columns (X_S, X_F, X_IMP, X_S_F) belong to their base value X as observation attributes
+    vset = set(values)
+
+    def root_of(n):
+        last = None
+        while FLAG_SUFFIX.search(n):
+            n = FLAG_SUFFIX.sub("", n)
+            if n in vset:
+                last = n
+        return last
+
+    sat = defaultdict(list)
+    for n in usable:
+        r = root_of(n)
+        if r and n != r and n not in required:
+            sat[r].append(n)
+    sat_cols = {s for l in sat.values() for s in l}
+    values = [n for n in values if n not in sat_cols]
+
+    required = [n for n in required if n not in values and n not in sat_cols]
+    strings = [n for n in usable if n not in values and n not in sat_cols]
     strings = (required + [n for n in strings if n not in required])
     strings = list(dict.fromkeys(strings))
     strings = [n for n in strings if INT_DIMS.match(n)] + [n for n in strings if not INT_DIMS.match(n)]
     strings = strings[:MAX_STRING_COLS]
     if not values:
-        return required, strings, []
+        return required, strings, [], {}
     room = max(1, MAX_VARS - len(strings))
-    chunks = [values[i:i + room] for i in range(0, len(values), room)]
-    return required, strings, chunks
+    chunks, cur, cost = [], [], 0
+    for n in values:                                  # each value costs 1 + its flag columns
+        c = 1 + len(sat.get(n, []))
+        if cur and cost + c > room:
+            chunks.append(cur)
+            cur, cost = [], 0
+        cur.append(n)
+        cost += c
+    if cur:
+        chunks.append(cur)
+    return required, strings, chunks, dict(sat)
 
 
 def frequency(v, times):
@@ -519,14 +549,15 @@ def process_dataset(job):
             return done("metadata_only", "not a time series: metadata saved, no series")
 
         # b. variables ---------------------------------------------------------
-        required, strings, chunks = plan_variables(v)
+        required, strings, chunks, sat = plan_variables(v)
+        sat_all = {s for l in sat.values() for s in l}
         if not chunks:
             return done("error", "no numeric value variables found")
         row["value_vars"] = ",".join(sum(chunks, []))[:200]
         has_time = "time" in v
 
         # c. geography: every level that works ---------------------------------
-        first_names = list(dict.fromkeys(strings + chunks[0]))
+        first_names = list(dict.fromkeys(strings + chunks[0] + [s for c in chunks[0] for s in sat.get(c, [])]))
         geos, tried = pick_geographies(base, first_names, fips, has_time)
         if not geos:
             return done("empty" if all("empty" in t for t in tried) else "error",
@@ -543,7 +574,7 @@ def process_dataset(job):
             geo_label = f"{geo[0]} in {geo[1]}"
             key_cols = None
             for chunk in chunks:
-                names = list(dict.fromkeys(strings + chunk))
+                names = list(dict.fromkeys(strings + chunk + [s for c in chunk for s in sat.get(c, [])]))
                 records, err, time_desc = fetch_rows(base, names, geo, has_time)
                 if records is None:
                     print(f"[{ds_id}] {geo_label}: {err}")      # skip this geo, keep the others
@@ -568,7 +599,8 @@ def process_dataset(job):
                     unresolved += dropped
                     key_union = list(dict.fromkeys(key_union + key_cols))
                 attr_cols = [c for c in records[0]
-                             if c not in key_cols and c not in chunk and c not in time_cols and c != "_time"]
+                             if c not in key_cols and c not in chunk and c not in sat_all
+                             and c not in time_cols and c != "_time"]
                 for r in records:
                     dims = {"geography": geo_label} if multi_geo else {}
                     dims.update({c: r.get(c) for c in key_cols})
@@ -582,7 +614,7 @@ def process_dataset(job):
                         ob = {"time": r["_time"], "value": to_number(raw)}
                         if ob["value"] is None and raw not in (None, ""):
                             ob["raw"] = raw                       # flags like (S), (NA), X
-                        attrs = {c: r.get(c) for c in attr_cols if r.get(c) not in (None, "")}
+                        attrs = {c: r.get(c) for c in attr_cols + sat.get(val, []) if r.get(c) not in (None, "")}
                         if attrs:
                             ob["attributes"] = attrs
                         s["obs"][r["_time"]] = ob
