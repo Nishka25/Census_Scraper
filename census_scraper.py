@@ -264,7 +264,7 @@ def geo_options(fips):
     opts.append((None, None))                       # last resort: no geography
     return list(dict.fromkeys(opts))[:8]
 
-INT_DIMS = re.compile(r"^(age|sex)$", re.I)   # int-typed columns that are really dimensions (IDB)
+INT_DIMS = re.compile(r"^(age|sex|row_char_spaces|.*_ord)$", re.I)
 
 def plan_variables(v):
     """Split variables into series dimensions (codes/labels) and value columns, in request chunks."""
@@ -281,7 +281,9 @@ def plan_variables(v):
     required = [n for n in required if n not in values]     # cell_value is "required" but it is the value
     strings = [n for n in usable if n not in values]
     strings = (required + [n for n in strings if n not in required])
-    strings = list(dict.fromkeys(strings))[:MAX_STRING_COLS]
+    strings = list(dict.fromkeys(strings))
+    strings = [n for n in strings if INT_DIMS.match(n)] + [n for n in strings if not INT_DIMS.match(n)]
+    strings = strings[:MAX_STRING_COLS]
     if not values:                                          # nothing numeric: treat the strings as data
         return required, strings, []
     room = max(1, MAX_VARS - len(strings))
@@ -367,6 +369,9 @@ def choose_key(records, base_cols, candidates):
     distinct = {c: len({r.get(c) for r in records}) for c in candidates}
     key = list(base_cols)
     cands = [c for c in candidates if distinct[c] <= max(1, len(records) // 2)]
+    forced = [c for c in cands if INT_DIMS.match(c)]   # ordinal/position columns always identify a series
+    key += forced
+    cands = [c for c in cands if c not in forced]
     d = dups(key)
     while d and cands:
         # fewest duplicates, then fewest distinct values, then prefer codes (AGECAT) over labels (AGE_DESC)
