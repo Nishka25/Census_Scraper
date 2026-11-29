@@ -270,25 +270,27 @@ def geo_options(fips):
 
 INT_DIMS = re.compile(r"^(age|sex|row_char_spaces|.*_ord)$", re.I)
 
+GEO_LABELS = {"geotype", "geo_ttl", "us"}   # int-typed in metadata but really geography labels (ASM)
+
 def plan_variables(v):
     """Split variables into series dimensions (codes/labels) and value columns, in request chunks."""
-    usable = [n for n, i in v.items() if not i.get("predicateOnly") and n not in SKIP and n.upper() != "YR"]         
-    # "required": "true" and "default displayed" both mark the dataset's dimensions
-    # (SAHIE's AGECAT/SEXCAT/RACECAT/IPRCAT are "default displayed" strings)
+    usable = [n for n, i in v.items() if not i.get("predicateOnly") and n not in SKIP
+              and n.upper() != "YR"]
     required = [n for n in usable if str(v[n].get("required", "")).lower() in ("true", "default displayed")]
-    if "cell_value" in v:                                   # economic indicators style: one value column
+    if "cell_value" in v:
         values = ["cell_value"]
     else:
         values = [n for n in usable
                   if (v[n].get("predicateType") in ("int", "float") or is_measure(n, v[n]))
-                  and n not in required and not TIME_LIKE.match(n) and not looks_like_code(n, v[n]) and not INT_DIMS.match(n)]
-    required = [n for n in required if n not in values]     # cell_value is "required" but it is the value
+                  and n not in required and not TIME_LIKE.match(n) and not looks_like_code(n, v[n])
+                  and not INT_DIMS.match(n) and n.lower() not in GEO_LABELS]
+    required = [n for n in required if n not in values]
     strings = [n for n in usable if n not in values]
     strings = (required + [n for n in strings if n not in required])
     strings = list(dict.fromkeys(strings))
     strings = [n for n in strings if INT_DIMS.match(n)] + [n for n in strings if not INT_DIMS.match(n)]
     strings = strings[:MAX_STRING_COLS]
-    if not values:                                          # nothing numeric: treat the strings as data
+    if not values:
         return required, strings, []
     room = max(1, MAX_VARS - len(strings))
     chunks = [values[i:i + room] for i in range(0, len(values), room)]
