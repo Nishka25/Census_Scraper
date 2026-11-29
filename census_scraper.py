@@ -404,6 +404,13 @@ def time_proxies(records, cols):
             out.append(c)
     return out
 
+def widen(geo):
+    """Probe geographies use Wyoming to stay small; the real pull asks for every state."""
+    for_, in_ = geo
+    if in_ and f"state:{SMALL_STATE}" in in_:
+        in_ = in_.replace(f"state:{SMALL_STATE}", "state:*")
+    return for_, in_
+
 def fetch_rows(base, names, geo, has_time):
     """Full history for one variable chunk. Falls back to decade chunks if one call fails."""
     for_, in_ = geo
@@ -437,6 +444,24 @@ def pick_geography(base, names, fips, has_time):
             tried.append(f"for={for_} in={in_} time={probe}: {err or 'empty'}"[:160])
     return None, tried
 
+def pick_geographies(base, names, fips, has_time):
+    """One working (for, in) per geography level (us, state, county...), not just the first hit."""
+    probes = [f"from {datetime.now().year - 3}", f"from {SINCE}" if SINCE else "from 1900"] if has_time else [None]
+    found, levels, tried = [], set(), []
+    for probe in probes:
+        for for_, in_ in geo_options(fips):
+            level = for_.split(":")[0] if for_ else None
+            if level in levels or (level is None and found):
+                continue
+            rows, err = query(base, names, for_, in_, probe)
+            if rows:
+                found.append((for_, in_))
+                levels.add(level)
+            else:
+                tried.append(f"for={for_} in={in_} time={probe}: {err or 'empty'}"[:160])
+        if found:
+            break
+    return found, tried
 
 # ---------------------------------------------------------------------------
 # One dataset (runs inside a worker process)
@@ -495,56 +520,65 @@ def process_dataset(job):
         row["value_vars"] = ",".join(sum(chunks, []))[:200]
         has_time = "time" in v
 
-        # c. geography ---------------------------------------------------------
+        # c. geography: every level that works ---------------------------------
         first_names = list(dict.fromkeys(strings + chunks[0]))
-        geo, tried = pick_geography(base, first_names, fips, has_time)
-        if geo is None:
+        geos, tried = pick_geographies(base, first_names, fips, has_time)
+        if not geos:
             return done("empty" if all("empty" in t for t in tried) else "error",
                         tried[-1] if tried else "no geography worked")
-        row["geography"] = f"for={geo[0]} in={geo[1]}"
+        row["geography"] = " | ".join(f"for={g[0]} in={g[1]}" for g in geos)
+        multi_geo = len(geos) > 1
 
-        # d + e. pull each chunk, group into series ------------------------------
-        series = defaultdict(lambda: {"obs": {}})     # key -> {...}
-        key_cols, unresolved, time_desc = None, 0, ""
-        for chunk in chunks:
-            names = list(dict.fromkeys(strings + chunk))
-            records, err, time_desc = fetch_rows(base, names, geo, has_time)
-            if records is None:
-                return done("error", f"data request failed: {err}")
-            if not records:
-                continue
-            time_cols = add_time(records)
-            if time_cols is None:
-                return done("error", "rows have no time column")
-            if key_cols is None:
-                geo_cols = [c for c in records[0]
-                            if c not in names and c not in time_cols and c != "_time"]
-                base_cols = [c for c in required if c not in time_cols] + geo_cols
-                cands = [c for c in strings if c not in base_cols and c not in time_cols]
-                proxies = set(time_proxies(records, base_cols + cands))
-                base_cols = [c for c in base_cols if c not in proxies]
-                cands = [c for c in cands if c not in proxies]
-                key_cols, unresolved = choose_key(records, base_cols, cands)
-            attr_cols = [c for c in records[0]
-                         if c not in key_cols and c not in chunk and c not in time_cols and c != "_time"]
-            for r in records:
-                dims = {c: r.get(c) for c in key_cols}
-                for val in chunk:
-                    k = (val,) + tuple(dims.values())
-                    s = series[k]
-                    s["value_variable"], s["dimensions"] = val, dims
-                    if r["_time"] in s["obs"]:
-                        continue                                  # duplicate time: keep the first
-                    raw = r.get(val)
-                    ob = {"time": r["_time"], "value": to_number(raw)}
-                    if ob["value"] is None and raw not in (None, ""):
-                        ob["raw"] = raw                           # flags like (S), (NA), X
-                    attrs = {c: r.get(c) for c in attr_cols if r.get(c) not in (None, "")}
-                    if attrs:
-                        ob["attributes"] = attrs
-                    s["obs"][r["_time"]] = ob
+        # d + e. pull each geography x chunk, group into series ------------------
+        series = defaultdict(lambda: {"obs": {}})
+        key_union, unresolved, time_desc = [], 0, ""
+        for geo in geos:
+            geo = widen(geo)
+            geo_label = f"{geo[0]} in {geo[1]}"
+            key_cols = None
+            for chunk in chunks:
+                names = list(dict.fromkeys(strings + chunk))
+                records, err, time_desc = fetch_rows(base, names, geo, has_time)
+                if records is None:
+                    print(f"[{ds_id}] {geo_label}: {err}")      # skip this geo, keep the others
+                    continue
+                if not records:
+                    continue
+                time_cols = add_time(records)
+                if time_cols is None:
+                    break
+                if key_cols is None:
+                    geo_cols = [c for c in records[0]
+                                if c not in names and c not in time_cols and c != "_time"]
+                    base_cols = [c for c in required if c not in time_cols] + geo_cols
+                    cands = [c for c in strings if c not in base_cols and c not in time_cols]
+                    proxies = set(time_proxies(records, base_cols + cands))
+                    base_cols = [c for c in base_cols if c not in proxies]
+                    cands = [c for c in cands if c not in proxies]
+                    key_cols, dropped = choose_key(records, base_cols, cands)
+                    unresolved += dropped
+                    key_union = list(dict.fromkeys(key_union + key_cols))
+                attr_cols = [c for c in records[0]
+                             if c not in key_cols and c not in chunk and c not in time_cols and c != "_time"]
+                for r in records:
+                    dims = {"geography": geo_label} if multi_geo else {}
+                    dims.update({c: r.get(c) for c in key_cols})
+                    for val in chunk:
+                        k = (val,) + tuple(dims.values())
+                        s = series[k]
+                        s["value_variable"], s["dimensions"] = val, dims
+                        if r["_time"] in s["obs"]:
+                            continue                              # duplicate time: keep the first
+                        raw = r.get(val)
+                        ob = {"time": r["_time"], "value": to_number(raw)}
+                        if ob["value"] is None and raw not in (None, ""):
+                            ob["raw"] = raw                       # flags like (S), (NA), X
+                        attrs = {c: r.get(c) for c in attr_cols if r.get(c) not in (None, "")}
+                        if attrs:
+                            ob["attributes"] = attrs
+                        s["obs"][r["_time"]] = ob
 
-        row.update(time_query=time_desc or "", key_columns=",".join(key_cols or []))
+        row.update(time_query=time_desc or "", key_columns=",".join(key_union))
         if not series:
             write_manifest(manifest_path, series_dir, job, "empty", [], {})
             return done("empty", "valid query but no rows")
@@ -552,7 +586,7 @@ def process_dataset(job):
         # f. write one JSON per series ---------------------------------------------
         entries = write_series(series_dir, job, slug, v, series, row, base, time_desc)
         n_obs = sum(e["n_observations"] for e in entries)
-        extra = {"key_columns": key_cols, "geography": row["geography"],
+        extra = {"key_columns": key_union, "geography": row["geography"],
                  "duplicate_rows_dropped": unresolved}
         write_manifest(manifest_path, series_dir, job, "ok", entries, extra)
         row.update(n_series=len(entries), n_observations=n_obs)
@@ -574,11 +608,14 @@ def write_series(series_dir, job, slug, v, series, row, base, time_desc):
     # dimensions that never change across the dataset (e.g. time_slot_id=0, us=1) stay in the
     # file but are left out of the readable id: timeseries_eits_mwts__SM_yes_42
     all_dims = [s["dimensions"] for s in series.values()]
-    varying = [c for c in all_dims[0] if len({d.get(c) for d in all_dims}) > 1]
+    all_cols = list(dict.fromkeys(c for d in all_dims for c in d))
+    varying = [c for c in all_cols if len({d.get(c) for d in all_dims}) > 1]
+
     used, entries = set(), []
     for k, s in series.items():
         val, dims = s["value_variable"], s["dimensions"]
-        parts = ([val] if multi_value else []) + [str(dims[c]) for c in varying]
+        parts = ([val] if multi_value else []) + [str(dims.get(c, "")) for c in varying]
+
         if not parts:
             parts = [val]
         readable = slugify("_".join(parts), 110)
