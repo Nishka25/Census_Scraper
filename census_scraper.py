@@ -727,7 +727,8 @@ def main():
     print(f"Downloading with {a.workers} parallel workers -> {OUT}\n")
     # maxtasksperchild: restart each worker after a few datasets so memory from big ones is freed
     pool = Pool(a.workers, initializer=init_worker, initargs=(str(OUT), KEY, BASE, SINCE),
-                maxtasksperchild=10)
+                maxtasksperchild=1)
+
     try:
         with open(log_path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
@@ -750,7 +751,19 @@ def main():
     finally:
         pool.join()
 
+    # datasets that never returned a row (worker killed, e.g. out of memory)
+    seen = {r["dataset_id"] for r in results}
+    missing = [j for j in jobs if j["id"] not in seen]
+    if missing:
+        with open(log_path, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+            for j in missing:
+                res = {"dataset_id": j["id"], "title": j.get("title"), "status": "no_record",
+                       "n_series": 0, "n_observations": 0, "message": "worker died, no result returned"}
+                results.append(res)
+                writer.writerow(res)
     status = Counter(r["status"] for r in results)
+
     summary = {"finished_at": now_iso(), "minutes": round((time.time() - started) / 60, 1),
                "datasets": len(results), "status_counts": dict(status),
                "total_series": sum(r["n_series"] for r in results),
@@ -759,7 +772,7 @@ def main():
                "largest_datasets_mb": {r["dataset_id"]: r.get("size_mb", 0) for r in
                                        sorted(results, key=lambda r: -r.get("size_mb", 0))[:20]},
                "failed": [{"dataset_id": r["dataset_id"], "status": r["status"], "message": r["message"]}
-                            for r in results if r["status"] in ("error", "empty", "partial")],
+                            for r in results if r["status"] in ("error", "empty", "partial", "no_record")],
                "warnings": [{"dataset_id": r["dataset_id"], "message": r["message"]}
                             for r in results if r["status"] == "ok" and "duplicate" in r["message"]]}
     write_json(OUT / "run_summary.json", summary)
