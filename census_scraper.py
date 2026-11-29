@@ -318,16 +318,23 @@ def to_number(x):
     except ValueError:
         return None
 
+PERIOD_COL = re.compile(r"^(week|cycle)$", re.I)   # within-year period columns (HPS WEEK, HH Pulse CYCLE)
 
 def add_time(records):
     """Give every row a '_time' string. Uses 'time', or builds one from year/quarter/month columns."""
     if not records:
         return None
     cols = records[0].keys()
+
     if "time" in cols:
+        period = next((c for c in cols if PERIOD_COL.match(c)), None)
         for r in records:
-            r["_time"] = r["time"]
-        return ["time"]
+            t = str(r["time"])
+            if period and r.get(period) not in (None, ""):
+                t += f"-{period[0].upper()}{r[period]}"      # 2023-W63, 2024-C09
+            r["_time"] = t
+        return ["time"] + ([period] if period else [])
+
     tcols = [c for c in cols if TIME_LIKE.match(c)]
     year = next((c for c in tcols if c.lower() in ("year", "date_code", "datecode", "period")), None)
     if not year:
@@ -373,6 +380,17 @@ def choose_key(records, base_cols, candidates):
         d = nd
     return key, d
 
+def time_proxies(records, cols):
+    """Columns whose value is fixed by the time period AND changes over time
+    (time_slot_id, WEEK, CYCLE, SURVEY_YEAR). They label the period, so they must not split series."""
+    out = []
+    for c in cols:
+        per_time = defaultdict(set)
+        for r in records:
+            per_time[r["_time"]].add(r.get(c))
+        if all(len(s) == 1 for s in per_time.values()) and len(set().union(*per_time.values())) > 1:
+            out.append(c)
+    return out
 
 def fetch_rows(base, names, geo, has_time):
     """Full history for one variable chunk. Falls back to decade chunks if one call fails."""
@@ -491,6 +509,9 @@ def process_dataset(job):
                             if c not in names and c not in time_cols and c != "_time"]
                 base_cols = [c for c in required if c not in time_cols] + geo_cols
                 cands = [c for c in strings if c not in base_cols and c not in time_cols]
+                proxies = set(time_proxies(records, base_cols + cands))
+                base_cols = [c for c in base_cols if c not in proxies]
+                cands = [c for c in cands if c not in proxies]
                 key_cols, unresolved = choose_key(records, base_cols, cands)
             attr_cols = [c for c in records[0]
                          if c not in key_cols and c not in chunk and c not in time_cols and c != "_time"]
