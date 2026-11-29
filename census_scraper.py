@@ -566,7 +566,7 @@ def process_dataset(job):
         multi_geo = len(geos) > 1
 
         # d + e. pull each geography x chunk, group into series ------------------
-        series = defaultdict(lambda: {"obs": {}})
+        series = defaultdict(lambda: {"obs": {}, "query_geographies": set()})
         key_union, unresolved, time_desc = [], 0, ""
         partial = False
         for geo in geos:
@@ -608,6 +608,7 @@ def process_dataset(job):
                         k = (val,) + tuple(dims.values())
                         s = series[k]
                         s["value_variable"], s["dimensions"] = val, dims
+                        s["query_geographies"].add(geo_label)
                         if r["_time"] in s["obs"]:
                             continue                              # duplicate time: keep the first
                         raw = r.get(val)
@@ -702,7 +703,11 @@ def write_series(series_dir, job, slug, v, series, row, base, time_desc):
             "n_observations": len(obs),
             "start": times[0] if times else None,
             "end": times[-1] if times else None,
-            "query": {"api": base, "geography": row["geography"], "time": time_desc},
+            "query": {
+                "api": base,
+                "geography": " | ".join(sorted(s.get("query_geographies", set()))),
+                "time": time_desc,
+            },
             "fetched_at": now_iso(),
             "observations": obs,
         }
