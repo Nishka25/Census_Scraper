@@ -78,10 +78,14 @@ TIME_LIKE = re.compile(r"^(year|quarter|month|period|date_?code)$", re.I)
 CODE_NAME = re.compile(r"(cat|code|_id|fips|^state|^county|naics\d*|sic\d*|geo_?id|flag)$", re.I)
 CODE_LABEL = re.compile(r"\b(code|category|fips|identifier|flag)\b", re.I)
 
+SALES_LABEL = re.compile(r"sales|shipments|revenue|receipts|dollar|payroll|expenditure|cost|value of", re.I)
 
 def looks_like_code(name, info):
-    return bool(CODE_NAME.search(name) or CODE_LABEL.search(str(info.get("label", ""))))
-
+    label = str(info.get("label", ""))
+    # numeric measures whose label merely mentions "code" (NAPCSDOL) are values, not codes
+    if info.get("predicateType") in ("int", "float") and SALES_LABEL.search(label) and not CODE_NAME.search(name):
+        return False
+    return bool(CODE_NAME.search(name) or CODE_LABEL.search(label))
 
 # string-typed columns that are really measurements (SAHIE's NIC_MOE etc. are typed "string")
 MEASURE_NAME = re.compile(r"_(moe|pt|lb90|ub90|se|cv)$", re.I)
