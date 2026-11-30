@@ -78,10 +78,14 @@ TIME_LIKE = re.compile(r"^(year|quarter|month|period|date_?code)$", re.I)
 CODE_NAME = re.compile(r"(cat|code|_id|fips|^state|^county|naics\d*|sic\d*|geo_?id|flag)$", re.I)
 CODE_LABEL = re.compile(r"\b(code|category|fips|identifier|flag)\b", re.I)
 
+SALES_LABEL = re.compile(r"sales|shipments|revenue|receipts|dollar|payroll|expenditure|cost|value of", re.I)
 
 def looks_like_code(name, info):
-    return bool(CODE_NAME.search(name) or CODE_LABEL.search(str(info.get("label", ""))))
-
+    label = str(info.get("label", ""))
+    # numeric measures whose label merely mentions "code" (NAPCSDOL) are values, not codes
+    if info.get("predicateType") in ("int", "float") and SALES_LABEL.search(label) and not CODE_NAME.search(name):
+        return False
+    return bool(CODE_NAME.search(name) or CODE_LABEL.search(label))
 
 # string-typed columns that are really measurements (SAHIE's NIC_MOE etc. are typed "string")
 MEASURE_NAME = re.compile(r"_(moe|pt|lb90|ub90|se|cv)$", re.I)
@@ -151,7 +155,7 @@ def http_get(url, params=None, retries=4):
             if "key" in loc:
                 raise ApiKeyError(f"Census redirected to {loc} (API key missing or invalid)")
             return r
-        if r.status_code in (429, 502, 503, 504):
+        if r.status_code in (429, 500, 502, 503, 504, 524):
             last = f"HTTP {r.status_code}"
             time.sleep(3 * 2 ** attempt)
             continue
@@ -260,32 +264,67 @@ def geo_options(fips):
         elif req == ["state"]:
             opts.append((f"{name}:*", f"state:{SMALL_STATE}"))
         elif req == ["state", "county"]:
-            opts.append((f"{name}:*", f"state:{SMALL_STATE} county:001"))
+            opts.append((f"{name}:*", f"state:{SMALL_STATE} county:*"))
     opts.append((None, None))                       # last resort: no geography
     return list(dict.fromkeys(opts))[:8]
 
+INT_DIMS = re.compile(r"^(age|sex|indlevel|row_char_spaces|.*_ord)$", re.I)
+
+GEO_LABELS = {"geotype", "geo_ttl", "us"}   # int-typed in metadata but really geography labels (ASM)
+
+FLAG_SUFFIX = re.compile(r"_(s|f|imp)$", re.I)   # standard error / flag / imputation flag
 
 def plan_variables(v):
-    """Split variables into series dimensions (codes/labels) and value columns, in request chunks."""
-    usable = [n for n, i in v.items() if not i.get("predicateOnly") and n not in SKIP]
-    # "required": "true" and "default displayed" both mark the dataset's dimensions
-    # (SAHIE's AGECAT/SEXCAT/RACECAT/IPRCAT are "default displayed" strings)
+    """Split variables into series dimensions, value columns, and per-value flag columns (attributes)."""
+    usable = [n for n, i in v.items() if not i.get("predicateOnly") and n not in SKIP
+              and n.upper() != "YR"]
     required = [n for n in usable if str(v[n].get("required", "")).lower() in ("true", "default displayed")]
-    if "cell_value" in v:                                   # economic indicators style: one value column
+    if "cell_value" in v:
         values = ["cell_value"]
     else:
         values = [n for n in usable
                   if (v[n].get("predicateType") in ("int", "float") or is_measure(n, v[n]))
-                  and n not in required and not TIME_LIKE.match(n) and not looks_like_code(n, v[n])]
-    required = [n for n in required if n not in values]     # cell_value is "required" but it is the value
-    strings = [n for n in usable if n not in values]
+                  and n not in required and not TIME_LIKE.match(n) and not looks_like_code(n, v[n])
+                  and not INT_DIMS.match(n) and n.lower() not in GEO_LABELS]
+    # flag columns (X_S, X_F, X_IMP, X_S_F) belong to their base value X as observation attributes
+    vset = set(values)
+
+    def root_of(n):
+        last = None
+        while FLAG_SUFFIX.search(n):
+            n = FLAG_SUFFIX.sub("", n)
+            if n in vset:
+                last = n
+        return last
+
+    sat = defaultdict(list)
+    for n in usable:
+        r = root_of(n)
+        if r and n != r and n not in required:
+            sat[r].append(n)
+    sat_cols = {s for l in sat.values() for s in l}
+    values = [n for n in values if n not in sat_cols]
+
+    required = [n for n in required if n not in values and n not in sat_cols]
+    strings = [n for n in usable if n not in values and n not in sat_cols]
     strings = (required + [n for n in strings if n not in required])
-    strings = list(dict.fromkeys(strings))[:MAX_STRING_COLS]
-    if not values:                                          # nothing numeric: treat the strings as data
-        return required, strings, []
+    strings = list(dict.fromkeys(strings))
+    strings = [n for n in strings if INT_DIMS.match(n)] + [n for n in strings if not INT_DIMS.match(n)]
+    strings = strings[:MAX_STRING_COLS]
+    if not values:
+        return required, strings, [], {}
     room = max(1, MAX_VARS - len(strings))
-    chunks = [values[i:i + room] for i in range(0, len(values), room)]
-    return required, strings, chunks
+    chunks, cur, cost = [], [], 0
+    for n in values:                                  # each value costs 1 + its flag columns
+        c = 1 + len(sat.get(n, []))
+        if cur and cost + c > room:
+            chunks.append(cur)
+            cur, cost = [], 0
+        cur.append(n)
+        cost += c
+    if cur:
+        chunks.append(cur)
+    return required, strings, chunks, dict(sat)
 
 
 def frequency(v, times):
@@ -318,16 +357,23 @@ def to_number(x):
     except ValueError:
         return None
 
+PERIOD_COL = re.compile(r"^(week|cycle)$", re.I)   # within-year period columns (HPS WEEK, HH Pulse CYCLE)
 
 def add_time(records):
     """Give every row a '_time' string. Uses 'time', or builds one from year/quarter/month columns."""
     if not records:
         return None
     cols = records[0].keys()
+
     if "time" in cols:
+        period = next((c for c in cols if PERIOD_COL.match(c)), None)
         for r in records:
-            r["_time"] = r["time"]
-        return ["time"]
+            t = str(r["time"])
+            if period and r.get(period) not in (None, ""):
+                t += f"-{period[0].upper()}{r[period]}"      # 2023-W63, 2024-C09
+            r["_time"] = t
+        return ["time"] + ([period] if period else [])
+
     tcols = [c for c in cols if TIME_LIKE.match(c)]
     year = next((c for c in tcols if c.lower() in ("year", "date_code", "datecode", "period")), None)
     if not year:
@@ -359,6 +405,9 @@ def choose_key(records, base_cols, candidates):
     distinct = {c: len({r.get(c) for r in records}) for c in candidates}
     key = list(base_cols)
     cands = [c for c in candidates if distinct[c] <= max(1, len(records) // 2)]
+    forced = [c for c in cands if INT_DIMS.match(c)]   # ordinal/position columns always identify a series
+    key += forced
+    cands = [c for c in cands if c not in forced]
     d = dups(key)
     while d and cands:
         # fewest duplicates, then fewest distinct values, then prefer codes (AGECAT) over labels (AGE_DESC)
@@ -373,26 +422,49 @@ def choose_key(records, base_cols, candidates):
         d = nd
     return key, d
 
+def time_proxies(records, cols):
+    """Columns whose value is fixed by the time period AND changes over time
+    (time_slot_id, WEEK, CYCLE, SURVEY_YEAR). They label the period, so they must not split series."""
+    out = []
+    for c in cols:
+        per_time = defaultdict(set)
+        for r in records:
+            per_time[r["_time"]].add(r.get(c))
+        if all(len(s) == 1 for s in per_time.values()) and len(set().union(*per_time.values())) > 1:
+            out.append(c)
+    return out
+
+def widen(geo):
+    """Probe geographies use Wyoming to stay small; the real pull asks for every state."""
+    for_, in_ = geo
+    if in_ and f"state:{SMALL_STATE}" in in_:
+        in_ = in_.replace(f"state:{SMALL_STATE}", "state:*")
+    return for_, in_
 
 def fetch_rows(base, names, geo, has_time):
-    """Full history for one variable chunk. Falls back to decade chunks if one call fails."""
+    """Full history for one chunk. Falls back to decades, then 5-year halves. Flags failed ranges."""
     for_, in_ = geo
     full = f"from {SINCE}" if SINCE else "from 1900"
     rows, err = query(base, names, for_, in_, full if has_time else None)
     if rows is not None or not has_time:
         return rows, err, full if has_time else None
-    # one big call failed: go decade by decade
-    out, errs = [], []
+    out, failed = [], []
     start = int(SINCE) if SINCE else 1940
     for s in range(start, datetime.now().year + 1, 10):
         part, perr = query(base, names, for_, in_, f"from {s} to {s + 9}")
+        if part is None:                                  # decade failed: try two 5-year halves
+            part = []
+            for a, b in ((s, s + 4), (s + 5, s + 9)):
+                half, herr = query(base, names, for_, in_, f"from {a} to {b}")
+                if half:
+                    part += half
+                elif half is None:
+                    failed.append(f"{a}-{b}: {herr}"[:90])
         if part:
             out += part
-        elif perr:
-            errs.append(f"{s}s: {perr[:80]}")
     if out:
-        return out, None, "decade chunks" + (f" ({len(errs)} decades failed)" if errs else "")
-    return None, (errs[0] if errs else err), "decade chunks"
+        return out, None, "decade chunks" + (f" (FAILED: {len(failed)} ranges)" if failed else "")
+    return None, (failed[0] if failed else err), "decade chunks"
 
 
 def pick_geography(base, names, fips, has_time):
@@ -407,6 +479,24 @@ def pick_geography(base, names, fips, has_time):
             tried.append(f"for={for_} in={in_} time={probe}: {err or 'empty'}"[:160])
     return None, tried
 
+def pick_geographies(base, names, fips, has_time):
+    """One working (for, in) per geography level (us, state, county...), not just the first hit."""
+    probes = [f"from {datetime.now().year - 3}", f"from {SINCE}" if SINCE else "from 1900"] if has_time else [None]
+    found, levels, tried = [], set(), []
+    for probe in probes:
+        for for_, in_ in geo_options(fips):
+            level = for_.split(":")[0] if for_ else None
+            if level in levels or (level is None and found):
+                continue
+            rows, err = query(base, names, for_, in_, probe)
+            if rows:
+                found.append((for_, in_))
+                levels.add(level)
+            else:
+                tried.append(f"for={for_} in={in_} time={probe}: {err or 'empty'}"[:160])
+        if found:
+            break
+    return found, tried
 
 # ---------------------------------------------------------------------------
 # One dataset (runs inside a worker process)
@@ -459,59 +549,81 @@ def process_dataset(job):
             return done("metadata_only", "not a time series: metadata saved, no series")
 
         # b. variables ---------------------------------------------------------
-        required, strings, chunks = plan_variables(v)
+        required, strings, chunks, sat = plan_variables(v)
+        sat_all = {s for l in sat.values() for s in l}
         if not chunks:
             return done("error", "no numeric value variables found")
         row["value_vars"] = ",".join(sum(chunks, []))[:200]
         has_time = "time" in v
 
-        # c. geography ---------------------------------------------------------
-        first_names = list(dict.fromkeys(strings + chunks[0]))
-        geo, tried = pick_geography(base, first_names, fips, has_time)
-        if geo is None:
+        # c. geography: every level that works ---------------------------------
+        first_names = list(dict.fromkeys(strings + chunks[0] + [s for c in chunks[0] for s in sat.get(c, [])]))
+        geos, tried = pick_geographies(base, first_names, fips, has_time)
+        if not geos:
             return done("empty" if all("empty" in t for t in tried) else "error",
                         tried[-1] if tried else "no geography worked")
-        row["geography"] = f"for={geo[0]} in={geo[1]}"
+        row["geography"] = " | ".join(f"for={g[0]} in={g[1]}" for g in geos)
+        multi_geo = len(geos) > 1
 
-        # d + e. pull each chunk, group into series ------------------------------
-        series = defaultdict(lambda: {"obs": {}})     # key -> {...}
-        key_cols, unresolved, time_desc = None, 0, ""
-        for chunk in chunks:
-            names = list(dict.fromkeys(strings + chunk))
-            records, err, time_desc = fetch_rows(base, names, geo, has_time)
-            if records is None:
-                return done("error", f"data request failed: {err}")
-            if not records:
-                continue
-            time_cols = add_time(records)
-            if time_cols is None:
-                return done("error", "rows have no time column")
-            if key_cols is None:
-                geo_cols = [c for c in records[0]
-                            if c not in names and c not in time_cols and c != "_time"]
-                base_cols = [c for c in required if c not in time_cols] + geo_cols
-                cands = [c for c in strings if c not in base_cols and c not in time_cols]
-                key_cols, unresolved = choose_key(records, base_cols, cands)
-            attr_cols = [c for c in records[0]
-                         if c not in key_cols and c not in chunk and c not in time_cols and c != "_time"]
-            for r in records:
-                dims = {c: r.get(c) for c in key_cols}
-                for val in chunk:
-                    k = (val,) + tuple(dims.values())
-                    s = series[k]
-                    s["value_variable"], s["dimensions"] = val, dims
-                    if r["_time"] in s["obs"]:
-                        continue                                  # duplicate time: keep the first
-                    raw = r.get(val)
-                    ob = {"time": r["_time"], "value": to_number(raw)}
-                    if ob["value"] is None and raw not in (None, ""):
-                        ob["raw"] = raw                           # flags like (S), (NA), X
-                    attrs = {c: r.get(c) for c in attr_cols if r.get(c) not in (None, "")}
-                    if attrs:
-                        ob["attributes"] = attrs
-                    s["obs"][r["_time"]] = ob
+        # d + e. pull each geography x chunk, group into series ------------------
+        series = defaultdict(lambda: {"obs": {}, "query_geographies": set()})
+        key_union, unresolved, time_desc = [], 0, ""
+        partial = False
+        for geo in geos:
+            geo = widen(geo)
+            geo_label = " ".join(x for x in (geo[0], f"in {geo[1]}" if geo[1] else None) if x) or "none"
+            key_cols = None
+            for chunk in chunks:
+                names = list(dict.fromkeys(strings + chunk + [s for c in chunk for s in sat.get(c, [])]))
+                records, err, time_desc = fetch_rows(base, names, geo, has_time)
+                if records is None:
+                    print(f"[{ds_id}] {geo_label}: {err}")      # skip this geo, keep the others
+                    partial = True
+                    continue
+                if "FAILED" in (time_desc or ""):
+                    partial = True
+                if not records:
+                    continue
+                time_cols = add_time(records)
+                if time_cols is None:
+                    break
+                if key_cols is None:
+                    geo_cols = [c for c in records[0]
+                                if c not in names and c not in time_cols and c != "_time"]
+                    base_cols = [c for c in required if c not in time_cols] + geo_cols
+                    cands = [c for c in strings if c not in base_cols and c not in time_cols]
+                    proxies = set(time_proxies(records, base_cols + cands))
+                    base_cols = [c for c in base_cols if c not in proxies]
+                    cands = [c for c in cands if c not in proxies]
+                    key_cols, dropped = choose_key(records, base_cols, cands)
+                    unresolved += dropped
+                    key_union = list(dict.fromkeys(key_union + key_cols))
+                attr_cols = [c for c in records[0]
+                             if c not in key_cols and c not in chunk and c not in sat_all
+                             and c not in time_cols and c != "_time" and not TIME_LIKE.match(c)]
+                for r in records:
+                    dims = {"geography": geo_label} if multi_geo else {}
+                    dims.update({c: r.get(c) for c in key_cols})
+                    for val in chunk:
+                        k = (val,) + tuple(dims.values())
+                        s = series[k]
+                        s["value_variable"], s["dimensions"] = val, dims
+                        s["query_geographies"].add(geo_label)
+                        if r["_time"] in s["obs"]:
+                            continue                              # duplicate time: keep the first
+                        raw = r.get(val)
+                        ob = {"time": r["_time"], "value": to_number(raw)}
+                        if ob["value"] is None and raw not in (None, ""):
+                            ob["raw"] = raw                       # flags like (S), (NA), X
+                        attrs = {c: r.get(c) for c in sat.get(val, []) if r.get(c) not in (None, "")}
+                        if attrs:
+                            ob["attributes"] = attrs                  # flags: standard error, imputation...
+                        extra_a = {c: r.get(c) for c in attr_cols if r.get(c) not in (None, "")}
+                        if extra_a:
+                            ob["_extra"] = extra_a                    # labels; hoisted to the series in write_series
+                        s["obs"][r["_time"]] = ob
 
-        row.update(time_query=time_desc or "", key_columns=",".join(key_cols or []))
+        row.update(time_query=time_desc or "", key_columns=",".join(key_union))
         if not series:
             write_manifest(manifest_path, series_dir, job, "empty", [], {})
             return done("empty", "valid query but no rows")
@@ -519,12 +631,15 @@ def process_dataset(job):
         # f. write one JSON per series ---------------------------------------------
         entries = write_series(series_dir, job, slug, v, series, row, base, time_desc)
         n_obs = sum(e["n_observations"] for e in entries)
-        extra = {"key_columns": key_cols, "geography": row["geography"],
+        extra = {"key_columns": key_union, "geography": row["geography"],
                  "duplicate_rows_dropped": unresolved}
-        write_manifest(manifest_path, series_dir, job, "ok", entries, extra)
+        status = "partial" if partial else "ok"
+        write_manifest(manifest_path, series_dir, job, status, entries, extra)
         row.update(n_series=len(entries), n_observations=n_obs)
         msg = f"{unresolved} duplicate (series,time) rows dropped" if unresolved else ""
-        return done("ok", msg)
+        if partial:
+            msg = ("PARTIAL: some geographies/decades failed; " + msg)[:300]
+        return done(status, msg)
 
     except ApiKeyError as e:
         return done("key_error", e)
@@ -541,11 +656,14 @@ def write_series(series_dir, job, slug, v, series, row, base, time_desc):
     # dimensions that never change across the dataset (e.g. time_slot_id=0, us=1) stay in the
     # file but are left out of the readable id: timeseries_eits_mwts__SM_yes_42
     all_dims = [s["dimensions"] for s in series.values()]
-    varying = [c for c in all_dims[0] if len({d.get(c) for d in all_dims}) > 1]
+    all_cols = list(dict.fromkeys(c for d in all_dims for c in d))
+    varying = [c for c in all_cols if len({d.get(c) for d in all_dims}) > 1]
+
     used, entries = set(), []
     for k, s in series.items():
         val, dims = s["value_variable"], s["dimensions"]
-        parts = ([val] if multi_value else []) + [str(dims[c]) for c in varying]
+        parts = ([val] if multi_value else []) + [str(dims.get(c, "")) for c in varying]
+
         if not parts:
             parts = [val]
         readable = slugify("_".join(parts), 110)
@@ -556,6 +674,19 @@ def write_series(series_dir, job, slug, v, series, row, base, time_desc):
         used.add(sid.lower())
         obs = [s["obs"][t] for t in sorted(s["obs"])]       # Census does not return rows in order
         times = [o["time"] for o in obs]
+        # label columns (GEO_TTL, NAICS_TTL, ST ...): constant within a series -> store once on the series;
+        # if one ever varies across observations, keep it on each observation instead
+        labels = {}
+        for c in {c for o in obs for c in o.get("_extra", {})}:
+            vals = {o.get("_extra", {}).get(c) for o in obs}
+            if len(vals) == 1:
+                labels[c] = next(iter(vals))
+            else:
+                for o in obs:
+                    if c in o.get("_extra", {}):
+                        o.setdefault("attributes", {})[c] = o["_extra"][c]
+        for o in obs:
+            o.pop("_extra", None)
         doc = {
             "series_id": sid,
             "series_key": full_key,
@@ -566,12 +697,17 @@ def write_series(series_dir, job, slug, v, series, row, base, time_desc):
             "value_label": (v.get(val) or {}).get("label"),
             "dimensions": dims,
             "dimension_labels": {c: (v.get(c) or {}).get("label", "geography") for c in dims},
+            "labels": labels,
             "frequency": frequency(v, times),
             "units": None,      # not provided by the Census API; fill from documentation later
             "n_observations": len(obs),
             "start": times[0] if times else None,
             "end": times[-1] if times else None,
-            "query": {"api": base, "geography": row["geography"], "time": time_desc},
+            "query": {
+                "api": base,
+                "geography": " | ".join(sorted(s.get("query_geographies", set()))),
+                "time": time_desc,
+            },
             "fetched_at": now_iso(),
             "observations": obs,
         }
@@ -645,7 +781,8 @@ def main():
     print(f"Downloading with {a.workers} parallel workers -> {OUT}\n")
     # maxtasksperchild: restart each worker after a few datasets so memory from big ones is freed
     pool = Pool(a.workers, initializer=init_worker, initargs=(str(OUT), KEY, BASE, SINCE),
-                maxtasksperchild=10)
+                maxtasksperchild=1)
+
     try:
         with open(log_path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
@@ -668,7 +805,19 @@ def main():
     finally:
         pool.join()
 
+    # datasets that never returned a row (worker killed, e.g. out of memory)
+    seen = {r["dataset_id"] for r in results}
+    missing = [j for j in jobs if j["id"] not in seen]
+    if missing:
+        with open(log_path, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+            for j in missing:
+                res = {"dataset_id": j["id"], "title": j.get("title"), "status": "no_record",
+                       "n_series": 0, "n_observations": 0, "message": "worker died, no result returned"}
+                results.append(res)
+                writer.writerow(res)
     status = Counter(r["status"] for r in results)
+
     summary = {"finished_at": now_iso(), "minutes": round((time.time() - started) / 60, 1),
                "datasets": len(results), "status_counts": dict(status),
                "total_series": sum(r["n_series"] for r in results),
@@ -677,7 +826,7 @@ def main():
                "largest_datasets_mb": {r["dataset_id"]: r.get("size_mb", 0) for r in
                                        sorted(results, key=lambda r: -r.get("size_mb", 0))[:20]},
                "failed": [{"dataset_id": r["dataset_id"], "status": r["status"], "message": r["message"]}
-                          for r in results if r["status"] in ("error", "empty")],
+                            for r in results if r["status"] in ("error", "empty", "partial", "no_record")],
                "warnings": [{"dataset_id": r["dataset_id"], "message": r["message"]}
                             for r in results if r["status"] == "ok" and "duplicate" in r["message"]]}
     write_json(OUT / "run_summary.json", summary)

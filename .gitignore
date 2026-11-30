@@ -1,0 +1,7 @@
+/data/*
+!/data/Census/
+/data/Census/*
+!/data/Census/run_log.csv
+!/data/Census/catalog.json
+!/data/Census/run_summary.json
+__pycache__/
